@@ -17,9 +17,9 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::Shell::{self as shell, IShellWindows, IWebBrowser2};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindowLongPtrW,
-    GetWindowTextW, GetWindowThreadProcessId, GetWindowRect, IsChild, IsWindow, IsWindowVisible,
-    SetForegroundWindow,
+    EnumChildWindows, EnumWindows, GetAncestor, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo,
+    GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId, GetWindowRect, IsChild, IsWindow,
+    IsWindowVisible, SetForegroundWindow, GUITHREADINFO,
     SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED,
     SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
     GA_PARENT, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, HWND_TOP, SW_HIDE, SW_SHOW, WS_BORDER, WS_CAPTION,
@@ -749,13 +749,30 @@ pub fn attach_input(tid: u32, attach: bool) {
 pub fn focus_into(host: HWND, top: HWND, already_attached: bool) {
     // Breadcrumb: AttachThreadInput + SetForegroundWindow is the other place
     // where we touch foreign window state from our own thread.
-    tracing::info!(?host, ?top, already_attached, "focus_into");
     unsafe {
         let ours = GetCurrentThreadId();
         let target = GetWindowThreadProcessId(top, None);
         let fg = GetForegroundWindow();
         let fg_tid = if fg.0.is_null() { 0 } else { GetWindowThreadProcessId(fg, None) };
 
+        // Already foreground AND that Explorer thread's focus is already on
+        // `top`? Do nothing. Re-issuing SetForegroundWindow/SetFocus makes
+        // our frame bounce WM_NCACTIVATE(0), which clears hover and hides
+        // the hover tooltip (twice per "+" click in the 2026-12-07 trace).
+        // A no-op handover has no benefit and is the whole flicker.
+        let mut gti = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        let focus_already = fg == host
+            && target != 0
+            && GetGUIThreadInfo(target, &mut gti).is_ok()
+            && gti.hwndFocus == top;
+        if focus_already {
+            return;
+        }
+
+        tracing::info!(?host, ?top, already_attached, "focus_into");
         let attach_target = !already_attached && target != 0 && target != ours;
         let attach_fg = fg_tid != 0 && fg_tid != ours && fg_tid != target;
 

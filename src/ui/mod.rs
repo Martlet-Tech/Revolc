@@ -38,8 +38,9 @@ use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateAcceleratorTableW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyAcceleratorTable, DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows,
-    GetAncestor, GetClientRect, GetParent, GetMessageW, GetClassNameW, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindow, IsWindowVisible, IsZoomed, LoadCursorW,
+    GetAncestor, GetClientRect, GetForegroundWindow, GetParent, GetMessageW, GetClassNameW,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindow, IsWindowVisible,
+    IsZoomed, LoadCursorW,
     MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW,
     SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
     SetWindowTextW, ShowWindow, TrackPopupMenuEx,
@@ -1306,8 +1307,14 @@ impl App {
             self.tooltip_content = Some(content);
             self.tooltip_layout = Some(layout);
             self.move_tooltip(layout, control_screen);
-            let _ = InvalidateRect(self.tooltip_hwnd, None, true);
+            // Show then flush synchronously: InvalidateRect alone queues an
+            // async WM_PAINT, so the card appeared empty for one frame
+            // (f42/f48 in the 2026-12-07 GIF). ShowWindow + UpdateWindow run
+            // in the same synchronous call — no message pump between them —
+            // so the first frame the screen can present already has the text.
             let _ = ShowWindow(self.tooltip_hwnd, SW_SHOWNA);
+            let _ = InvalidateRect(self.tooltip_hwnd, None, true);
+            let _ = UpdateWindow(self.tooltip_hwnd);
         }
     }
 
@@ -1549,6 +1556,14 @@ impl App {
             tracing::info!(tab = i, ?pid, ?old, new = ?path, "tab navigated (BHO event, pid)");
             self.tabs.set_path(i, path);
         }
+    }
+
+    /// Explorer reports a generic window title ("文件资源管理器" / "File
+    /// Explorer") before navigation has filled in the folder name. Overwriting
+    /// a known path-derived label with that placeholder makes the tab text
+    /// flip twice on every "+": AXS15260D -> 文件资源管理器 -> AXS15260D.
+    fn is_generic_explorer_title(title: &str) -> bool {
+        matches!(title, "文件资源管理器" | "File Explorer" | "Explorer")
     }
 
     /// Last path segment as a folder name ("D:\a\b" -> "b", "D:\" -> "").
@@ -1997,12 +2012,18 @@ impl App {
         self.launch_tab_view(at, path);
     }
 
-    /// Shared tail of new_tab / new_tab_after: arm the reserve clock, show and
-    /// activate the new tab, then spawn the Explorer window to absorb.
+    /// Shared tail of new_tab / new_tab_after: arm the reserve clock, mark
+    /// the tab active in the model, then spawn the Explorer window to absorb.
+    ///
+    /// Do NOT call activate() here. The new view is still View::Pending with
+    /// no Explorer child behind it; activate() would hide the previous pane
+    /// and redraw_all() would erase the main client (hbrBackground is null),
+    /// exposing #2b2b2b until absorb finishes ~760ms later. The real
+    /// activate() runs in absorb_window() once a view actually exists.
     fn launch_tab_view(&mut self, at: usize, path: String) {
         self.reserve_deadline = Some(Instant::now() + RESERVE_TTL);
+        let _ = self.tabs.activate(at);
         self.sync_tabbar();
-        self.activate(at);
         self.arm_burst();
         host::spawn_explorer(&path);
     }
@@ -2310,8 +2331,12 @@ impl App {
             }
         }
         // Display text comes from the window title so it follows navigation.
+        // A generic pre-navigation title is not a real label: if we already
+        // know the path, keep the path-derived name instead of flipping the
+        // tab text to "文件资源管理器" and back one tick later.
         let title = host::window_title(top);
-        if !title.is_empty() {
+        let path_known = self.tabs.get(idx).map(|t| !t.path.is_empty()).unwrap_or(false);
+        if !title.is_empty() && !(path_known && Self::is_generic_explorer_title(&title)) {
             self.tabs.set_label(idx, title);
         } else if self.tabs.get(idx).map(|t| t.label.is_empty()).unwrap_or(false) {
             let fallback = short_label(&self.tabs.get(idx).map(|t| t.path.clone()).unwrap_or_default());
@@ -2498,6 +2523,11 @@ impl App {
                 let (old, path) = self.tabs.get(i)
                     .map(|t| (t.label.clone(), t.path.clone()))
                     .unwrap_or_default();
+                // Ignore the generic "文件资源管理器" title while a real
+                // path-derived label is already showing (see absorb_window).
+                if !path.is_empty() && Self::is_generic_explorer_title(&title) {
+                    continue;
+                }
                 if self.tabs.set_label(i, title.clone()) {
                     // The tray menu reads labels from the per-window MRU, not
                     // from the tab strip. Keep the MRU in lockstep with the
@@ -3214,6 +3244,14 @@ impl App {
             self.layout();
         }
         let active = self.tabs.active_index();
+        // While the active tab is still reserved (spawned but not absorbed
+        // yet), keep the outgoing pane on screen. Hiding it here — 15ms after
+        // the "+" click, before the new Explorer child exists — leaves the
+        // main client with no child to cover it and flashes #2b2b2b for the
+        // whole ~760ms until absorb. absorb_window() calls activate() once
+        // the view is real, and that swap hides the old pane in the same
+        // pass that shows the new one.
+        let active_pending = self.views.get(active).map(|v| v.is_pending()).unwrap_or(false);
         let rc = self.view_rect();
         let mut restyled = false;
         let mut became_visible = false;
@@ -3242,7 +3280,7 @@ impl App {
                 // Includes "grace expired and Explorer never showed it": the
                 // tab must not stay black forever.
                 show = Some(v.top);
-            } else if !want && vis {
+            } else if !want && vis && !active_pending {
                 hide.push(v.top);
             }
         }
@@ -3714,7 +3752,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_NCACTIVATE => {
             let app = app_from(hwnd);
             if wp.0 == 0 {
-                app.clear_hover();
+                // focus_into() deliberately moves focus into the absorbed
+                // Explorer child (a foreign thread). Windows reports that as
+                // "our frame is deactivating" even though the user is still
+                // on this window. Clearing hover here hid the tooltip twice
+                // per "+" click. Only drop hover when the foreground window
+                // is genuinely outside our window tree.
+                let fg = GetForegroundWindow();
+                let fg_root = if fg.0.is_null() { HWND::default() } else { GetAncestor(fg, GA_ROOT) };
+                if fg_root != hwnd {
+                    app.clear_hover();
+                }
             }
             let maximized = app.is_maximized();
             if app.tabbar.set_chrome(app.tabbar.hover(), maximized, wp.0 != 0) {
