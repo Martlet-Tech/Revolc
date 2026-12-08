@@ -26,7 +26,7 @@ use windows::Win32::Graphics::Gdi::{
     DeleteDC, DeleteObject, EndPaint, FillRect, GetDC, GetMonitorInfoW, InvalidateRect,
     MonitorFromWindow, RedrawWindow, ReleaseDC, ScreenToClient, SelectObject, SetWindowRgn,
     UpdateWindow, HBRUSH, HBITMAP, HDC, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
-    RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, SRCCOPY,
+    RDW_ALLCHILDREN, RDW_INVALIDATE, RDW_UPDATENOW, SRCCOPY,
 };
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -2856,13 +2856,26 @@ impl App {
         // client to the tab-bar background (the green flash). Switching left
         // happened to show the lower-index target before hiding the old pane,
         // which is why the bug was direction-dependent.
+        // A pre-show Explorer frame deliberately stays hidden inside its grace
+        // period (set_visible(true) returns early). If we hide the outgoing
+        // pane in that case, NO child covers the view rect and the main
+        // window's WM_ERASEBKGND floods it with #2b2b2b — the black flash on
+        // new/close tab (2026-12-08 trace). Keep the old pane until the new
+        // one is actually on screen; enforce_views() then swaps them in the
+        // same tick the Explorer frame appears.
+        let target_will_show = self.views.get(i)
+            .and_then(|slot| slot.as_hosted())
+            .map(|v| !v.waiting_for_explorer() || host::is_visible(v.top))
+            .unwrap_or(false);
         if let Some(v) = self.views.get_mut(i).and_then(|slot| slot.as_hosted_mut()) {
             v.set_visible(true);
         }
-        for (j, slot) in self.views.iter_mut().enumerate() {
-            if j != i {
-                if let Some(v) = slot.as_hosted_mut() {
-                    v.set_visible(false);
+        if target_will_show {
+            for (j, slot) in self.views.iter_mut().enumerate() {
+                if j != i {
+                    if let Some(v) = slot.as_hosted_mut() {
+                        v.set_visible(false);
+                    }
                 }
             }
         }
@@ -3110,7 +3123,9 @@ impl App {
     fn invalidate_view(&self) {
         let rc = self.view_rect();
         unsafe {
-            let _ = InvalidateRect(self.main_hwnd, Some(&rc), true);
+            // bErase=false: the view rect belongs to the Explorer child;
+            // erasing the parent here only flashes #2b2b2b (2026-12-08 trace).
+            let _ = InvalidateRect(self.main_hwnd, Some(&rc), false);
             let _ = UpdateWindow(self.main_hwnd);
         }
     }
@@ -3216,10 +3231,16 @@ impl App {
                 self.main_hwnd,
                 None,
                 None,
-                RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+                // No RDW_ERASE: it reaches the absorbed Explorer child via
+                // RDW_ALLCHILDREN and makes it wipe its client to the dark
+                // background before repainting — the black flash on every
+                // new/close tab (2026-12-08 trace). Our own frame background
+                // is filled by WM_ERASEBKGND on normal paints; an invalidate
+                // is enough to keep the vacated band from keeping stale pixels.
+                RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW,
             );
             // Same-thread children (our tab bar) are painted by the call
-            // above; the host's own erase still has to be flushed now.
+            // above; flush the host's own paint synchronously now.
             let _ = UpdateWindow(self.main_hwnd);
         }
     }
@@ -4105,12 +4126,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             app.dump_layout("WM_SIZE");
             // Maximize state drives the restore glyph in the caption buttons.
             app.sync_chrome();
-            // The main window has no background brush, so anything the tab
-            // area does not cover keeps the *previous* frame's pixels: after
-            // maximize/restore that shows up as a duplicate tab bar and black
-            // bands. Erase + repaint on every resize, synchronously.
+            // Repaint on every resize synchronously, but do not erase: the
+            // view rect is owned by the Explorer child, and asking WM_ERASEBKGND
+            // to wipe the whole client flashes #2b2b2b while the child catches
+            // up. The chrome strip repaints itself in paint_band().
             unsafe {
-                let _ = InvalidateRect(hwnd, None, true);
+                let _ = InvalidateRect(hwnd, None, false);
                 let _ = UpdateWindow(hwnd);
             }
             LRESULT(0)
@@ -4120,8 +4141,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let (r, g, b) = app.cfg.get().color(|t| &t.tabbar_background);
             unsafe {
                 let brush = CreateSolidBrush(gdi::rgb(r, g, b));
-                let mut rc = RECT::default();
-                let _ = GetClientRect(hwnd, &mut rc);
+                // Only the chrome strip is ours to paint. The rest of the
+                // client belongs to the absorbed Explorer child (or to a
+                // Painted page's WM_PAINT). Filling the whole client with
+                // #2b2b2b here is what flashes black whenever no child is on
+                // screen yet — new/close tab (2026-12-08 trace).
+                let rc = RECT {
+                    left: 0,
+                    top: 0,
+                    right: app.client().right,
+                    bottom: CHROME_HEIGHT,
+                };
                 let _ = FillRect(HDC(wp.0 as *mut _), &rc, brush);
                 let _ = DeleteObject(HGDIOBJ(brush.0));
             }

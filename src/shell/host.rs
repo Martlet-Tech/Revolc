@@ -704,9 +704,14 @@ pub fn force_visible(top: HWND, visible: bool) {
 /// InvalidateRect is allowed across processes (it just marks the region dirty
 /// in the owner's queue), unlike RedrawWindow with RDW_UPDATENOW which would
 /// block us until the other thread paints.
+///
+/// bErase = false: with TRUE, Explorer erases its whole client to its dark
+/// background first and then repaints ribbon/address/list in stages — the
+/// black flash on every new/close tab (2026-12-08 trace, 98% dark coverage).
+/// The controls repaint themselves on WM_PAINT anyway, so erasing is redundant.
 pub fn nudge_paint(top: HWND) {
     unsafe {
-        let _ = InvalidateRect(top, None, true);
+        let _ = InvalidateRect(top, None, false);
     }
 }
 
