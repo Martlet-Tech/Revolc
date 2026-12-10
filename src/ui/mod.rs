@@ -422,6 +422,10 @@ pub(crate) struct App {
     tooltip_hwnd: HWND,
     /// Current tooltip content, or None when nothing is hovered.
     tooltip_content: Option<tooltip::Content>,
+    /// Client rect of the control the current tooltip is anchored to. Compared
+    /// together with the content: two tabs can show the same text while living
+    /// at different x positions.
+    tooltip_target: Option<RECT>,
     /// Measured card, computed when the hovered target changes.
     tooltip_layout: Option<tooltip::Layout>,
 }
@@ -845,6 +849,7 @@ impl App {
             settings_hover: false,
             tooltip_hwnd: HWND::default(),
             tooltip_content: None,
+            tooltip_target: None,
             tooltip_layout: None,
         });
         if settings_only || !takeover_on {
@@ -1264,6 +1269,7 @@ impl App {
         }
         let Some((content, control_client)) = target else {
             self.tooltip_content = None;
+            self.tooltip_target = None;
             self.tooltip_layout = None;
             unsafe {
                 let _ = ShowWindow(self.tooltip_hwnd, SW_HIDE);
@@ -1271,7 +1277,12 @@ impl App {
             return;
         };
         // Same target -> keep the locked position, do not follow the pointer.
-        if self.tooltip_content.as_ref() == Some(&content) {
+        // Compare the anchored rect too: two tabs can show identical text
+        // (same folder, or both still resolving an empty path), and moving
+        // between them must still move the card.
+        if self.tooltip_content.as_ref() == Some(&content)
+            && self.tooltip_target == Some(control_client)
+        {
             return;
         }
 
@@ -1305,6 +1316,7 @@ impl App {
             };
 
             self.tooltip_content = Some(content);
+            self.tooltip_target = Some(control_client);
             self.tooltip_layout = Some(layout);
             self.move_tooltip(layout, control_screen);
             // Show then flush synchronously: InvalidateRect alone queues an
@@ -1351,6 +1363,19 @@ impl App {
         }
     }
 
+    /// Text shown in a tab tooltip. The full path wins; a not-yet-resolved
+    /// path falls back to the title-derived label so an absorbed window never
+    /// produces a visible but empty card.
+    fn tab_tooltip_text(path: &str, label: &str) -> Option<String> {
+        if !path.is_empty() {
+            Some(path.to_owned())
+        } else if !label.is_empty() {
+            Some(label.to_owned())
+        } else {
+            None
+        }
+    }
+
     /// Build the tooltip target for the current hover state: the one-line
     /// content plus the hovered control's rectangle in strip-client coords.
     /// The rectangle anchors the card to the control, not the pointer, so the
@@ -1374,7 +1399,14 @@ impl App {
         if let Some(i) = over_tab {
             let tab = self.tabs.get(i)?;
             let rect = self.tabbar.tooltip_rect(i)?;
-            return Some((tooltip::Content(tab.path.clone()), rect));
+            // The full path is the preferred tooltip text. An absorbed window
+            // can arrive with an empty path and never get a BHO push (e.g.
+            // Revolc started after the folder was already open); painting that
+            // empty string yields a visible 64px card with no text. Use the
+            // title-derived label as a fallback, and show no card at all if
+            // neither field has text yet.
+            let text = Self::tab_tooltip_text(&tab.path, &tab.label)?;
+            return Some((tooltip::Content(text), rect));
         }
         if over_settings {
             return Some((tooltip::Content("设置".into()), chrome::settings_rect(width)));
@@ -4359,5 +4391,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(1) // non-zero = data accepted (WM_COPYDATA convention)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::App;
+
+    #[test]
+    fn tab_tooltip_prefers_path_then_label() {
+        assert_eq!(
+            App::tab_tooltip_text(r"D:\Projects\release", "release").as_deref(),
+            Some(r"D:\Projects\release")
+        );
+        assert_eq!(App::tab_tooltip_text("", "release").as_deref(), Some("release"));
+        assert_eq!(App::tab_tooltip_text("", ""), None);
     }
 }
